@@ -394,9 +394,8 @@ def parse_config(hf_config: Any) -> ModelConfig:
                 ["MistralLarge5ForConditionalGeneration"],
             )
         ),
-        # the family ships its own latent-MoE with packed mxfp4 banks; the engine
-        # MoE stack (banks, offload, strategy gates) must stay out of the loop
-        moe_enabled=False,
+        # latent routed experts run on the engine offload banks; dense FFN stays family code
+        moe_enabled=True,
         expert_quant="none",
         has_router_bias=False,
         n_shared_experts=int(hf_config.n_shared_experts),
