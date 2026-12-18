@@ -174,7 +174,7 @@ class GatedDeltaProduct(BaseOP):
         )
         self._conv_w = torch.cat(
             [self.q_conv1d.weight, self.k_conv1d.weight, self.v_conv1d.weight], dim=0
-        ).unsqueeze(1).contiguous()
+        ).contiguous()  # [conv_dim, kernel]: the causal_conv1d kernels want the weight 2D
         self._decay_beta = torch.cat([self.w_decay.weight, self.w_beta.weight], dim=0)
         self._a_log = self.decay.A_log.float()
         self._dt_bias = self.decay.dt_bias.float()
