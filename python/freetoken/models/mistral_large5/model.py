@@ -445,15 +445,8 @@ class MistralLarge5Model(BaseOP):
 
 class MistralLarge5ForConditionalGeneration(BaseLLMModel):
     def __init__(self, config):
-        args = config.ml5_args
         self.config = config
-        self.args = args
-        if getattr(config, "num_moe_layers", None) is None:
-            config.num_moe_layers = sum(1 for ffn in args.block_ffns if ffn == "moe")
-        if not getattr(config, "moe_strategy", None):
-            config.moe_strategy = "offload"
-        if not getattr(config, "decode_target", None):
-            config.decode_target = "gpu"
+        args = self.args = config.ml5_args
         self.model = MistralLarge5Model(args, config)
         self.lm_head = ParallelLMHead(
             num_embeddings=args.vocab_size,
