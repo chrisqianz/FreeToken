@@ -83,7 +83,8 @@ def iter_weights(
     sublayer_blocks = args.sublayer_blocks
     qscale_stems = _load_qscale_stems(model_path)
     for file in tqdm(iter_weight_files(model_path), desc="Loading mistral_large5 weights"):
-        with safetensors.safe_open(file, framework="pt", device=str(device)) as f:
+        # read on CPU: the fp8->bf16 dequant peaks are big and GPU staging doubles them
+        with safetensors.safe_open(file, framework="pt") as f:
             for raw_name in list(f.keys()):
                 if raw_name.endswith(_QSCALE_SUFFIX) or raw_name.startswith(
                     ("vision_encoder.", "patch_merger.", "vision_language_adapter.", "mtp_", "pre_mm_projector_norm")
@@ -105,9 +106,11 @@ def iter_weights(
                 stem = raw_name.removesuffix(".weight")
                 if raw_name.endswith(".weight") and stem in qscale_stems:
                     qscale = f.get_tensor(stem + _QSCALE_SUFFIX)
-                    tensor = _dequant_block_fp8(tensor, qscale)
+                    tensor = _dequant_block_fp8(tensor, qscale).to(device)
                 elif _is_fp32_leaf(name):
-                    tensor = tensor.to(torch.float32)
+                    tensor = tensor.to(torch.float32).to(device)
+                else:
+                    tensor = tensor.to(device)
                 yield name, tensor
 
 
