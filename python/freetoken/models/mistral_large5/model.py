@@ -386,18 +386,21 @@ class DecoderLayer(BaseOP):
             self.ffn_norm = RMSNorm(h, eps=args.norm_eps)
             self.ffn_connection = WideConnection(n, args.wide_residual_max_forget)
 
-    def _moe_forward(self, ffn_in: torch.Tensor, down_in: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _moe_forward(self, ffn_in: torch.Tensor, shortcut_in: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         args = self.args
         assert self.routed_expert_norm is not None and self.shared_experts is not None
         # the shared branch first: routed_forward may overwrite its input
         shared = _crelu2(
             ffn_in, self.shared_experts, args.activation_tanh_clamp_scale
         )
-        logits = torch.matmul(ffn_in.float(), self.gate.weight.t().float())
+        # the router and down proj read the normed SHORTCUT read, not the
+        # ffn-connection read (reference input_reads: WideRead(shortcut_wide_
+        # residual, shortcut_norm, routed_expert_down_proj))
+        logits = torch.matmul(shortcut_in.float(), self.gate.weight.t().float())
         probs = torch.sigmoid(logits + self.router_biases)
         weights, ids = probs.topk(args.num_experts_per_tok, dim=-1)
         weights = weights / weights.sum(-1, keepdim=True) * args.routed_scale
-        down = torch.matmul(down_in, self.routed_expert_down_proj.weight.t())
+        down = torch.matmul(shortcut_in, self.routed_expert_down_proj.weight.t())
         routed = self.experts.routed_forward(
             down, weights.float().contiguous(), ids.to(torch.int32).contiguous()
         )
@@ -418,8 +421,14 @@ class DecoderLayer(BaseOP):
         ffn_x, streams_r = self.ffn_connection.unpack(streams)
         ffn_in = self.ffn_norm.forward(ffn_x)
         if self.routed_expert_norm is not None:
-            down_input = self.shortcut_moe_pre_norm.forward(ffn_x)
-            routed, shared = self._moe_forward(ffn_in, down_input)
+            # separate wide read for the routed branch: own read logits, then
+            # shortcut_moe_pre_norm (reference MistralLatentMoE shortcut_read)
+            sx = torch.matmul(
+                streams_r.view(-1, self.n, self.args.hidden_size).float(),
+                torch.sigmoid(self.shortcut_moe_reader.read_logit.float())[:, None],
+            ).sum(1).to(streams_r.dtype)
+            shortcut_in = self.shortcut_moe_pre_norm.forward(sx)
+            routed, shared = self._moe_forward(ffn_in, shortcut_in)
             return self.ffn_connection.write(streams_r, routed, shared)
         assert self.ffn is not None
         return self.ffn_connection.write(streams_r, self.ffn.forward(ffn_in))
