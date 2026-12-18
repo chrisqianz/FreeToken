@@ -424,7 +424,7 @@ class MistralLarge5Model(BaseOP):
             num_embeddings=args.vocab_size, embedding_dim=args.hidden_size
         )
         moe_ids = iter(
-            i for i, ffn in enumerate(args.block_ffns) if ffn == "moe"
+            range(sum(ffn == "moe" for ffn in args.block_ffns))
         )
         self.layers = OPList([
             DecoderLayer(args, i, config, next(moe_ids) if ffn == "moe" else -1)
