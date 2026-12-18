@@ -54,62 +54,19 @@ class ParamBag(BaseOP):
         raise NotImplementedError
 
 
-class LatentMoE(BaseOP):
-    """Latent MoE: sigmoid routing over the mxfp4 routed experts behind a latent
-    bottleneck. The experts are the engine's offload layer (host banks, GPU slot
-    cache, ``crelu2`` kernel); this class keeps the router, the latent down/up
-    projections with their norm, and the shared expert."""
+class _FFNBody(BaseOP):
+    """Two-matrix clamped relu^2 FFN body: w1 up, w2 down, no gate multiply."""
 
-    def __init__(self, args: MistralLarge5Args, config: Any, moe_id: int, prefix: str):
+    def __init__(self, hidden: int, inter: int):
         super().__init__()
-        h = args.hidden_size
-        self.hidden = h
-        self.top_k = args.num_experts_per_tok
-        self.n_experts = args.num_experts
-        self.routed_scale = args.routed_scale
-        self.latent = args.expert_latent_size
-        self.gate = ParamBag(weight=torch.empty(self.n_experts, h, dtype=torch.bfloat16))
-        self.router_biases = torch.empty(self.n_experts, dtype=torch.float32)
-        self.routed_expert_down_proj = ParamBag(
-            weight=torch.empty(self.latent, h, dtype=torch.bfloat16)
-        )
-        self.routed_expert_norm = RMSNorm(self.latent, eps=1e-5)
-        self.routed_expert_up_proj = ParamBag(
-            weight=torch.empty(h, self.latent, dtype=torch.bfloat16)
-        )
-        self.shared_experts = ClampedReLU2FeedForward(
-            h, args.moe_intermediate_size, args.activation_tanh_clamp_scale
-        )
-        self.experts = make_moe_layer(
-            config,
-            layer_id=moe_id,
-            num_experts=self.n_experts,
-            top_k=self.top_k,
-            hidden_size=self.latent,
-            intermediate_size=args.moe_intermediate_size,
-            renormalize=False,
-            activation="clamped_relu2_no_mul",
-            limit=args.activation_tanh_clamp_scale,
-            quant_config=Mxfp4Config({}),
-            prefix=f"{prefix}.experts",
-        )
+        self.w1 = ParamBag(weight=torch.empty(inter, hidden, dtype=torch.bfloat16))
+        self.w2 = ParamBag(weight=torch.empty(hidden, inter, dtype=torch.bfloat16))
 
-    def forward(
-        self, ffn_input: torch.Tensor, router_input: torch.Tensor, down_input: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        # the shared branch first: routed_forward may overwrite its input
-        shared = self.shared_experts.forward(ffn_input)
-        logits = torch.matmul(router_input.float(), self.gate.weight.t().float())
-        probs = torch.sigmoid(logits + self.router_biases)
-        weights, ids = probs.topk(self.top_k, dim=-1)
-        weights = weights / weights.sum(-1, keepdim=True) * self.routed_scale
-        down = torch.matmul(down_input, self.routed_expert_down_proj.weight.t())
-        routed = self.experts.routed_forward(
-            down, weights.float().contiguous(), ids.to(torch.int32).contiguous()
-        )
-        routed = self.routed_expert_norm.forward(routed)
-        routed = torch.matmul(routed, self.routed_expert_up_proj.weight.t())
-        return routed, shared
+
+def _crelu2(x: torch.Tensor, body: _FFNBody, clamp: float) -> torch.Tensor:
+    h = torch.matmul(x, body.w1.weight.t())
+    h = torch.clamp(h.float(), 0.0, clamp).square_().to(x.dtype)
+    return torch.matmul(h, body.w2.weight.t())
 
 
 class WideReader(BaseOP):
@@ -353,22 +310,22 @@ class SparseMQA(BaseOP):
 
 
 class ClampedReLU2FeedForward(BaseOP):
+    """Dense FFN: checkpoint path is ``ffn.ffn.w{1,2}``."""
+
     def __init__(self, hidden: int, inter: int, clamp: float):
         super().__init__()
         self.clamp = clamp
-        self.w1 = ParamBag(weight=torch.empty(inter, hidden, dtype=torch.bfloat16))
-        self.w2 = ParamBag(weight=torch.empty(hidden, inter, dtype=torch.bfloat16))
+        self.ffn = _FFNBody(hidden, inter)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        h = torch.matmul(x, self.w1.weight.t())
-        h = torch.clamp(h.float(), 0.0, self.clamp).square_().to(x.dtype)
-        return torch.matmul(h, self.w2.weight.t())
+        return _crelu2(x, self.ffn, self.clamp)
 
 
 class DecoderLayer(BaseOP):
     def __init__(self, args: MistralLarge5Args, layer_id: int, config: Any, moe_id: int):
         super().__init__()
         self.layer_id = layer_id
+        self.args = args
         n = args.num_residual_streams
         mixer = args.block_mixers[layer_id]
         ffn = args.block_ffns[layer_id]
@@ -381,21 +338,67 @@ class DecoderLayer(BaseOP):
         else:
             self.attention = SparseMQA(args, layer_id)
             self._uses_linear_pool = False
-        self.mlp: BaseOP | None = None
+        self.ffn: ClampedReLU2FeedForward | None = None
         self.ffn_norm: RMSNorm | None = None
         self.ffn_connection: WideConnection | None = None
-        self.shortcut_norm: RMSNorm | None = None
+        self.routed_expert_norm: RMSNorm | None = None
         if ffn == "moe":
-            self.mlp = LatentMoE(args, config, moe_id, f"model.layers.{layer_id}.mlp")
+            # the latent-moe parameters sit directly on the layer: the checkpoint
+            # keys are layers.N.gate / routed_expert_* / shared_experts.w{1,2}
+            self.gate = ParamBag(weight=torch.empty(args.num_experts, h, dtype=torch.bfloat16))
+            self.router_biases = torch.empty(args.num_experts, dtype=torch.float32)
+            self.routed_expert_down_proj = ParamBag(
+                weight=torch.empty(args.expert_latent_size, h, dtype=torch.bfloat16)
+            )
+            self.routed_expert_norm = RMSNorm(args.expert_latent_size, eps=args.norm_eps)
+            self.routed_expert_up_proj = ParamBag(
+                weight=torch.empty(h, args.expert_latent_size, dtype=torch.bfloat16)
+            )
+            self.shared_experts = _FFNBody(h, args.moe_intermediate_size)
+            self.experts = make_moe_layer(
+                config,
+                layer_id=moe_id,
+                num_experts=args.num_experts,
+                top_k=args.num_experts_per_tok,
+                hidden_size=args.expert_latent_size,
+                intermediate_size=args.moe_intermediate_size,
+                renormalize=False,
+                activation="clamped_relu2_no_mul",
+                limit=args.activation_tanh_clamp_scale,
+                quant_config=Mxfp4Config({}),
+                prefix=f"model.layers.{layer_id}.experts",
+            )
             self.ffn_norm = RMSNorm(h, eps=args.norm_eps)
             self.ffn_connection = WideConnection(n, args.wide_residual_max_forget)
-            self.shortcut_norm = RMSNorm(h, eps=args.norm_eps)
+            self.shortcut_moe_pre_norm = RMSNorm(h, eps=args.norm_eps)
+            self.shortcut_moe_reader = ParamBag(
+                read_logit=torch.empty(args.num_residual_streams, dtype=torch.float32)
+            )
         elif ffn == "dense":
-            self.mlp = ClampedReLU2FeedForward(
+            self.ffn = ClampedReLU2FeedForward(
                 h, args.intermediate_size, args.activation_tanh_clamp_scale
             )
             self.ffn_norm = RMSNorm(h, eps=args.norm_eps)
             self.ffn_connection = WideConnection(n, args.wide_residual_max_forget)
+
+    def _moe_forward(self, ffn_in: torch.Tensor, down_in: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        args = self.args
+        assert self.routed_expert_norm is not None and self.shared_experts is not None
+        # the shared branch first: routed_forward may overwrite its input
+        shared = _crelu2(
+            ffn_in, self.shared_experts, args.activation_tanh_clamp_scale
+        )
+        logits = torch.matmul(ffn_in.float(), self.gate.weight.t().float())
+        probs = torch.sigmoid(logits + self.router_biases)
+        weights, ids = probs.topk(args.num_experts_per_tok, dim=-1)
+        weights = weights / weights.sum(-1, keepdim=True) * args.routed_scale
+        down = torch.matmul(down_in, self.routed_expert_down_proj.weight.t())
+        routed = self.experts.routed_forward(
+            down, weights.float().contiguous(), ids.to(torch.int32).contiguous()
+        )
+        routed = self.routed_expert_norm.forward(routed)
+        routed = torch.matmul(routed, self.routed_expert_up_proj.weight.t())
+        return routed, shared
 
     def forward(self, streams: torch.Tensor) -> torch.Tensor:
         x, streams = self.attention_connection.unpack(streams)
@@ -405,15 +408,16 @@ class DecoderLayer(BaseOP):
         else:
             mixer_out = self.attention.forward(normed)
         streams = self.attention_connection.write(streams, mixer_out)
-        if self.mlp is None or self.ffn_norm is None or self.ffn_connection is None:
+        if self.ffn_norm is None or self.ffn_connection is None:
             return streams
         ffn_x, streams_r = self.ffn_connection.unpack(streams)
         ffn_in = self.ffn_norm.forward(ffn_x)
-        if self.shortcut_norm is not None:
-            down_input = self.shortcut_norm.forward(ffn_x)
-            routed, shared = self.mlp.forward(ffn_in, ffn_in, down_input)
+        if self.routed_expert_norm is not None:
+            down_input = self.shortcut_moe_pre_norm.forward(ffn_x)
+            routed, shared = self._moe_forward(ffn_in, down_input)
             return self.ffn_connection.write(streams_r, routed, shared)
-        return self.ffn_connection.write(streams_r, self.mlp.forward(ffn_in))
+        assert self.ffn is not None
+        return self.ffn_connection.write(streams_r, self.ffn.forward(ffn_in))
 
 
 class MistralLarge5Model(BaseOP):
@@ -475,7 +479,6 @@ class MistralLarge5ForConditionalGeneration(BaseLLMModel):
 
 __all__ = [
     "GatedDeltaProduct",
-    "LatentMoE",
     "MistralLarge5ForConditionalGeneration",
     "MistralLarge5Model",
     "SparseMQA",
