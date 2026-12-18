@@ -304,9 +304,11 @@ class SparseMQA(BaseOP):
             dim=-1,
         )
         q = q.reshape(total, self.n_heads, self.head_dim)
-        k = k.reshape(total, self.n_kv, self.head_dim)
-        v = v.reshape(total, self.n_kv, self.head_dim)
-        o = ctx.attn_backend.forward(q, k, v, self.layer_id, ctx.batch)
+        # the KV-store kernel wants k/v flat [total, n_kv * head_dim] with stride#0
+        # equal to that width: contiguous() after the split, no head reshape (m2 pattern)
+        o = ctx.attn_backend.forward(
+            q, k.contiguous(), v.contiguous(), self.layer_id, ctx.batch
+        )
         return torch.matmul(o.reshape(total, -1), self._wo.t())
 
 
