@@ -304,6 +304,16 @@ def load_args(hf_config: Any) -> MistralLarge5Args:
     )
 
 
+class MistralLarge5ModelConfig(ModelConfig):
+    # the interleaved M/E block layout has neither leading-dense nor all-MoE shape,
+    # so the property-based base count (num_layers - first_k_dense_replace) overstates it
+    @property
+    def num_moe_layers(self) -> int:
+        if self.ml5_args is None:
+            return super().num_moe_layers
+        return sum(1 for ffn in self.ml5_args.block_ffns if ffn == "moe")
+
+
 def parse_config(hf_config: Any) -> ModelConfig:
     args = load_args(hf_config)
     num_layers = len(args.block_mixers)
@@ -359,7 +369,7 @@ def parse_config(hf_config: Any) -> ModelConfig:
     # The checkpoint interleaves dense (blocks 0,1,38,39) and FFN-less blocks with
     # the MoE tail, so the engine's dense-prefix knob stays 0 and every block gets
     # expert slots; the family's decoder picks dense/none FFN per block from args.
-    return ModelConfig(
+    return MistralLarge5ModelConfig(
         num_layers=num_layers,
         num_qo_heads=int(getattr(hf_config, "num_attention_heads", 16)),
         num_kv_heads=args.num_kv_heads,
