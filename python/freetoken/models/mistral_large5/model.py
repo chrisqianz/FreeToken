@@ -77,7 +77,7 @@ class WideReader(BaseOP):
 
     def forward(self, streams: torch.Tensor) -> torch.Tensor:
         factors = torch.sigmoid(self.read_logit.float())
-        return torch.matmul(streams.float(), factors[:, None]).to(streams.dtype)
+        return (streams.float() * factors[None, :, None]).sum(1).to(streams.dtype)
 
 
 class WideDiscount(BaseOP):
