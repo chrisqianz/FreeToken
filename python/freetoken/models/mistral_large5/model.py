@@ -35,7 +35,7 @@ from freetoken.layers import (
 from freetoken.layers.quantization.configs import Mxfp4Config
 from freetoken.models.blocks import BaseLLMModel, embed_input_ids
 
-from .config import MistralLarge5Args, load_args
+from .config import MistralLarge5Args
 
 
 class ParamBag(BaseOP):
@@ -445,8 +445,7 @@ class MistralLarge5Model(BaseOP):
 
 class MistralLarge5ForConditionalGeneration(BaseLLMModel):
     def __init__(self, config):
-        hf_config = config.hf_config
-        args = load_args(hf_config)
+        args = config.ml5_args
         self.config = config
         self.args = args
         if getattr(config, "num_moe_layers", None) is None:
