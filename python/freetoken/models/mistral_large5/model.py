@@ -261,7 +261,9 @@ class GatedDeltaProduct(BaseOP):
                 initial_state=pool.recurrent_states[li],
                 inplace_final_state=True,
                 cu_seqlens=fla.cu_seqlens.to(torch.int64) * nh,
-                ssm_state_indices=fla.cache_indices.view(-1, 1),
+                # the kernel indexes this per householder step (i_t runs over steps
+                # since cu_seqlens is step-scaled); one slot per token must repeat
+                ssm_state_indices=fla.cache_indices.view(-1, 1).repeat_interleave(nh, dim=1),
                 use_qk_l2norm_in_kernel=True,
             )[0].reshape(total, nh, hv, dv)[:, -1]
 
