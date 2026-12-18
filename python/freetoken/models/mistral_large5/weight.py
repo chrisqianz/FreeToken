@@ -99,7 +99,7 @@ def iter_weights(
                     if match is None:
                         continue
                     position, rest = int(match.group(1)), match.group(2)
-                    if rest.startswith(_SKIP_PREFIXES) or _EXPERT_RE.match(rest) is not None:
+                    if rest.startswith(_SKIP_PREFIXES) or _EXPERT_RE.match(raw_name) is not None:
                         continue
                     name = f"model.layers.{sublayer_blocks[position]}.{rest}"
                 tensor = f.get_tensor(raw_name)
