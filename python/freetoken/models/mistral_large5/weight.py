@@ -2,10 +2,11 @@
 
 The checkpoint stores block-fp8 (e4m3 with ue8m0 scales per 32 columns) beside
 every quantized dense tensor; here they fold to bf16 so the model sees plain
-linear weights. mxfp4 routed experts pass through verbatim into the family's
-packed banks. Megatron sublayer indices fold onto decoder blocks via
-``sublayer_blocks``; the lightning indexer, MTP and vision tower keys are
-filtered out with the modules that consume them (P1+).
+linear weights. mxfp4 routed experts never enter the state dict: the engine
+banks loader streams them through ``iter_expert_pieces``. Megatron sublayer
+indices fold onto decoder blocks via ``sublayer_blocks``; the lightning
+indexer, MTP and vision tower keys are filtered out with the modules that
+consume them (P1+).
 """
 
 from __future__ import annotations
@@ -97,9 +98,7 @@ def iter_weights(
                     if match is None:
                         continue
                     position, rest = int(match.group(1)), match.group(2)
-                    if rest.startswith(_SKIP_PREFIXES):
-                        continue
-                    if rest.startswith("experts.") and not include_moe_experts:
+                    if rest.startswith(_SKIP_PREFIXES) or _EXPERT_RE.match(rest) is not None:
                         continue
                     name = f"model.layers.{sublayer_blocks[position]}.{rest}"
                 tensor = f.get_tensor(raw_name)
@@ -112,4 +111,66 @@ def iter_weights(
                 yield name, tensor
 
 
-__all__ = ["iter_weights"]
+_EXPERT_RE = re.compile(r"^layers\.(\d+)\.experts\.(\d+)\.w([12])\.(weight|weight_scale)$")
+_EXPERT_ROLES = {
+    "1": {"weight": "gate_up", "weight_scale": "gate_up_scale"},
+    "2": {"weight": "down", "weight_scale": "down_scale"},
+}
+
+
+def _expert_rank_map(args) -> dict[int, int]:
+    """Checkpoint layer position -> MoE-layer (bank) index, in block order."""
+    rank_of_block: dict[int, int] = {}
+    rank = 0
+    for block in range(args.num_layers):
+        if args.block_ffns[block] == "moe":
+            rank_of_block[block] = rank
+            rank += 1
+    return {
+        position: rank_of_block[block]
+        for position, block in enumerate(args.sublayer_blocks)
+        if block in rank_of_block
+    }
+
+
+def iter_expert_pieces(
+    model_path: str,
+    config,
+    kind,
+    *,
+    layers=None,
+    parallel: bool = False,
+    workers: int = 8,
+    chunk: int = 8 << 20,
+):
+    """The mxfp4 routed experts as per-expert pieces for the engine expert banks;
+    ``None`` for any other stored kind (the banks loader then falls back)."""
+    from freetoken.layers.quantization.scheme import QuantKind
+    from freetoken.moe.expert_pieces import per_expert_pieces
+
+    if kind is not QuantKind.MXFP4:
+        return None
+    args = load_args(cached_load_hf_config(model_path))
+    rank_of = _expert_rank_map(args)
+    keep = None if layers is None else set(layers)
+
+    def locate(name: str):
+        match = _EXPERT_RE.match(name)
+        if match is None:
+            return None
+        bank = rank_of.get(int(match.group(1)))
+        if bank is None or (keep is not None and bank not in keep):
+            return None
+        return bank, int(match.group(2)), _EXPERT_ROLES[match.group(3)][match.group(4)]
+
+    def tensors():
+        for file in iter_weight_files(model_path):
+            with safetensors.safe_open(file, framework="pt", device="cpu") as f:
+                for name in list(f.keys()):
+                    if _EXPERT_RE.match(name) and locate(name) is not None:
+                        yield name, f.get_tensor(name)
+
+    return per_expert_pieces(tensors(), locate, tensors_per_expert=4)
+
+
+__all__ = ["iter_expert_pieces", "iter_weights"]

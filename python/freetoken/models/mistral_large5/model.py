@@ -1,10 +1,11 @@
 """Mistral Large 5 decoder (NemoChonk-Nano-95B-A7B-Preview bring-up).
 
 P0 scope: text-only inference with the checkpoint's own arithmetic. Dense and
-MoE linears are plain bf16 ``torch.matmul`` over private fused buffers, the
-mxfp4 routed experts dequantize on the fly in family-local banks, and the
-lightning indexer / MTP / vision tower are skipped (``weight.py`` filters their
-keys). The GDP recurrence runs through the engine fla kernels expanded into
+shared linears are plain bf16 ``torch.matmul`` over private fused buffers, the
+mxfp4 routed experts run on the engine's offload expert banks (host banks plus
+the GPU slot cache, ``moe/fused_crelu2`` for the compute), and the lightning
+indexer / MTP / vision tower are skipped (``weight.py`` filters their keys).
+The GDP recurrence runs through the engine fla kernels expanded into
 ``num_householder`` gated-delta-rule steps per token; the MQA blocks attend
 densely through the engine attention backend (the BSA index pool does not pair
 with hybrid-linear models yet).
@@ -29,7 +30,9 @@ from freetoken.layers import (
     RMSNorm,
     VocabParallelEmbedding,
     iter_ops,
+    make_moe_layer,
 )
+from freetoken.layers.quantization.configs import Mxfp4Config
 from freetoken.models.blocks import BaseLLMModel, embed_input_ids
 
 from .config import MistralLarge5Args, load_args
@@ -51,7 +54,62 @@ class ParamBag(BaseOP):
         raise NotImplementedError
 
 
-_E2M1 = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
+class LatentMoE(BaseOP):
+    """Latent MoE: sigmoid routing over the mxfp4 routed experts behind a latent
+    bottleneck. The experts are the engine's offload layer (host banks, GPU slot
+    cache, ``crelu2`` kernel); this class keeps the router, the latent down/up
+    projections with their norm, and the shared expert."""
+
+    def __init__(self, args: MistralLarge5Args, config: Any, moe_id: int, prefix: str):
+        super().__init__()
+        h = args.hidden_size
+        self.hidden = h
+        self.top_k = args.num_experts_per_tok
+        self.n_experts = args.num_experts
+        self.routed_scale = args.routed_scale
+        self.latent = args.expert_latent_size
+        self.gate = ParamBag(weight=torch.empty(self.n_experts, h, dtype=torch.bfloat16))
+        self.router_biases = torch.empty(self.n_experts, dtype=torch.float32)
+        self.routed_expert_down_proj = ParamBag(
+            weight=torch.empty(self.latent, h, dtype=torch.bfloat16)
+        )
+        self.routed_expert_norm = RMSNorm(self.latent, eps=1e-5)
+        self.routed_expert_up_proj = ParamBag(
+            weight=torch.empty(h, self.latent, dtype=torch.bfloat16)
+        )
+        self.shared_experts = ClampedReLU2FeedForward(
+            h, args.moe_intermediate_size, args.activation_tanh_clamp_scale
+        )
+        self.experts = make_moe_layer(
+            config,
+            layer_id=moe_id,
+            num_experts=self.n_experts,
+            top_k=self.top_k,
+            hidden_size=self.latent,
+            intermediate_size=args.moe_intermediate_size,
+            renormalize=False,
+            activation="clamped_relu2_no_mul",
+            limit=args.activation_tanh_clamp_scale,
+            quant_config=Mxfp4Config({}),
+            prefix=f"{prefix}.experts",
+        )
+
+    def forward(
+        self, ffn_input: torch.Tensor, router_input: torch.Tensor, down_input: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # the shared branch first: routed_forward may overwrite its input
+        shared = self.shared_experts.forward(ffn_input)
+        logits = torch.matmul(router_input.float(), self.gate.weight.t().float())
+        probs = torch.sigmoid(logits + self.router_biases)
+        weights, ids = probs.topk(self.top_k, dim=-1)
+        weights = weights / weights.sum(-1, keepdim=True) * self.routed_scale
+        down = torch.matmul(down_input, self.routed_expert_down_proj.weight.t())
+        routed = self.experts.routed_forward(
+            down, weights.float().contiguous(), ids.to(torch.int32).contiguous()
+        )
+        routed = self.routed_expert_norm.forward(routed)
+        routed = torch.matmul(routed, self.routed_expert_up_proj.weight.t())
+        return routed, shared
 
 
 class WideReader(BaseOP):
@@ -307,111 +365,8 @@ class ClampedReLU2FeedForward(BaseOP):
         return torch.matmul(h, self.w2.weight.t())
 
 
-class _PackedExpertProj(BaseOP):
-    def __init__(self, out: int, in_features: int):
-        super().__init__()
-        self._in = in_features
-        self.weight = torch.empty(out, in_features // 2, dtype=torch.uint8)
-        self.weight_scale = torch.empty(out, in_features // 32, dtype=torch.uint8)
-
-    def forward(self) -> None:  # pragma: no cover - data holder
-        raise NotImplementedError
-
-
-class _PackedExpert(BaseOP):
-    def __init__(self, inter: int, latent: int):
-        super().__init__()
-        self.w1 = _PackedExpertProj(inter, latent)
-        self.w2 = _PackedExpertProj(latent, inter)
-
-    def forward(self) -> None:  # pragma: no cover - data holder
-        raise NotImplementedError
-
-
-class LatentMoE(BaseOP):
-    """Latent MoE: sigmoid routing over the mxfp4 routed experts behind a latent
-    bottleneck. P0 dequantizes the touched experts per call (correctness-first);
-    engine expert-bank kernels take over in P1."""
-
-    def __init__(self, args: MistralLarge5Args):
-        super().__init__()
-        h = args.hidden_size
-        self.hidden = h
-        self.top_k = args.num_experts_per_tok
-        self.n_experts = args.num_experts
-        self.routed_scale = args.routed_scale
-        self.clamp = args.activation_tanh_clamp_scale
-        self.latent = args.expert_latent_size
-        self.inter = args.moe_intermediate_size
-        self.gate = ParamBag(weight=torch.empty(self.n_experts, h, dtype=torch.bfloat16))
-        self.router_biases = torch.empty(self.n_experts, dtype=torch.float32)
-        self.routed_expert_down_proj = ParamBag(
-            weight=torch.empty(self.latent, h, dtype=torch.bfloat16)
-        )
-        self.routed_expert_norm = RMSNorm(self.latent, eps=1e-5)
-        self.routed_expert_up_proj = ParamBag(
-            weight=torch.empty(h, self.latent, dtype=torch.bfloat16)
-        )
-        self.shared_experts = ClampedReLU2FeedForward(h, self.inter, self.clamp)
-        self.experts = OPList(
-            [_PackedExpert(self.inter, self.latent) for _ in range(self.n_experts)]
-        )
-        self._lut: torch.Tensor | None = None
-
-    def _finalize(self) -> None:
-        self._lut = torch.tensor(_E2M1 + [-v for v in _E2M1], dtype=torch.float32,
-                                 device=self.gate.weight.device)
-
-    def _dequant(self, proj: _PackedExpertProj) -> torch.Tensor:
-        lut = self._lut
-        assert lut is not None, "LatentMoE._finalize has not run"
-        packed = proj.weight.to(torch.int16)
-        lo, hi = (packed & 0xF).long(), ((packed >> 4) & 0xF).long()
-        vals = torch.stack([lut[lo], lut[hi]], dim=-1).reshape(
-            proj.weight.shape[0], proj._in
-        )
-        scales = torch.exp2(proj.weight_scale.to(torch.float32) - 127.0).repeat_interleave(32, dim=1)
-        return (vals * scales).to(torch.bfloat16)
-
-    def forward(
-        self, ffn_input: torch.Tensor, router_input: torch.Tensor, down_input: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        device = ffn_input.device
-        total = ffn_input.shape[0]
-        logits = torch.matmul(router_input.float(), self.gate.weight.t().float())
-        probs = torch.sigmoid(logits + self.router_biases)
-        weights, ids = probs.topk(self.top_k, dim=-1)
-        weights = weights / weights.sum(-1, keepdim=True) * self.routed_scale
-
-        down = torch.matmul(down_input, self.routed_expert_down_proj.weight.t())
-        flat_ids = ids.reshape(-1)
-        flat_w = weights.reshape(-1)
-        tokens = torch.arange(total, device=device).repeat_interleave(self.top_k)
-        order = torch.argsort(flat_ids)
-        sorted_ids = flat_ids[order]
-        sorted_tokens = tokens[order]
-        boundaries = torch.searchsorted(
-            sorted_ids, torch.arange(self.n_experts + 1, device=device)
-        )
-        out = torch.zeros(total, self.latent, dtype=torch.float32, device=device)
-        for expert_id in range(self.n_experts):
-            lo, hi = int(boundaries[expert_id]), int(boundaries[expert_id + 1])
-            if hi <= lo:
-                continue
-            expert = self.experts.op_list[expert_id]
-            tok = sorted_tokens[lo:hi]
-            w = flat_w[order[lo:hi]][:, None]
-            h = torch.matmul(down[tok], self._dequant(expert.w1).t())
-            h = torch.clamp(h.float(), 0.0, self.clamp).square_().to(torch.bfloat16)
-            y = torch.matmul(h, self._dequant(expert.w2).t())
-            out.index_add_(0, tok, y.float() * w)
-        routed = self.routed_expert_norm.forward(out.to(torch.bfloat16))
-        routed = torch.matmul(routed, self.routed_expert_up_proj.weight.t())
-        return routed, self.shared_experts.forward(ffn_input)
-
-
 class DecoderLayer(BaseOP):
-    def __init__(self, args: MistralLarge5Args, layer_id: int):
+    def __init__(self, args: MistralLarge5Args, layer_id: int, config: Any, moe_id: int):
         super().__init__()
         self.layer_id = layer_id
         n = args.num_residual_streams
@@ -431,7 +386,7 @@ class DecoderLayer(BaseOP):
         self.ffn_connection: WideConnection | None = None
         self.shortcut_norm: RMSNorm | None = None
         if ffn == "moe":
-            self.mlp = LatentMoE(args)
+            self.mlp = LatentMoE(args, config, moe_id, f"model.layers.{layer_id}.mlp")
             self.ffn_norm = RMSNorm(h, eps=args.norm_eps)
             self.ffn_connection = WideConnection(n, args.wide_residual_max_forget)
             self.shortcut_norm = RMSNorm(h, eps=args.norm_eps)
@@ -462,13 +417,19 @@ class DecoderLayer(BaseOP):
 
 
 class MistralLarge5Model(BaseOP):
-    def __init__(self, args: MistralLarge5Args):
+    def __init__(self, args: MistralLarge5Args, config: Any):
         super().__init__()
         self.n = args.num_residual_streams
         self.embed_tokens = VocabParallelEmbedding(
             num_embeddings=args.vocab_size, embedding_dim=args.hidden_size
         )
-        self.layers = OPList([DecoderLayer(args, i) for i in range(args.num_layers)])
+        moe_ids = iter(
+            i for i, ffn in enumerate(args.block_ffns) if ffn == "moe"
+        )
+        self.layers = OPList([
+            DecoderLayer(args, i, config, next(moe_ids) if ffn == "moe" else -1)
+            for i, ffn in enumerate(args.block_ffns)
+        ])
         self.norm = RMSNorm(args.hidden_size, eps=args.norm_eps)
         self.wide_residual_readout = WideReader(args.num_residual_streams)
 
@@ -488,7 +449,13 @@ class MistralLarge5ForConditionalGeneration(BaseLLMModel):
         args = load_args(hf_config)
         self.config = config
         self.args = args
-        self.model = MistralLarge5Model(args)
+        if getattr(config, "num_moe_layers", None) is None:
+            config.num_moe_layers = sum(1 for ffn in args.block_ffns if ffn == "moe")
+        if not getattr(config, "moe_strategy", None):
+            config.moe_strategy = "offload"
+        if not getattr(config, "decode_target", None):
+            config.decode_target = "gpu"
+        self.model = MistralLarge5Model(args, config)
         self.lm_head = ParallelLMHead(
             num_embeddings=args.vocab_size,
             embedding_dim=args.hidden_size,
