@@ -5,8 +5,18 @@ from __future__ import annotations
 import torch
 
 from ..registry import LayerKind, register_method
-from ..scheme import MX_GROUP as GROUP, QuantKind
-from .base import BankSpec, ExpertView, fused_piece, is_resident, limit_or_inf, MoEConfig, MoEKernel, MoEMethod
+from ..scheme import MX_GROUP as GROUP
+from ..scheme import QuantKind
+from .base import (
+    BankSpec,
+    ExpertView,
+    MoEConfig,
+    MoEKernel,
+    MoEMethod,
+    fused_piece,
+    is_resident,
+    limit_or_inf,
+)
 
 E8M0 = torch.float8_e8m0fnu
 
@@ -29,7 +39,8 @@ class TritonMxfp4MoEKernel(MoEKernel):
         return self._common_reject(cfg, tp_ok=False, cpu_ok=True, plain_silu_only=False)
 
     def cpu_options(self, cfg: MoEConfig) -> dict[str, int]:
-        return {"act_block": int(cfg.act_block)}
+        assert cfg.act_block is not None  # unusable_reason rejects None before this
+        return {"act_block": cfg.act_block}
 
     def layout(self, cfg: MoEConfig) -> dict[str, BankSpec]:
         i, h = cfg.intermediate, cfg.hidden
@@ -98,7 +109,11 @@ class TritonGptossMxfp4MoEKernel(MoEKernel):
         return {}
 
     def apply(self, layer, x, topk_weights, topk_ids, view: ExpertView, *, is_prefill: bool):
-        from freetoken.moe.fused_mxfp4 import MXFP4_DECODE_MAX_TOKENS, run_mxfp4_prefill_experts_t, run_mxfp4_splitk_decode_experts
+        from freetoken.moe.fused_mxfp4 import (
+            MXFP4_DECODE_MAX_TOKENS,
+            run_mxfp4_prefill_experts_t,
+            run_mxfp4_splitk_decode_experts,
+        )
 
         t = view.tensors
         # the resident layer picks the split-K decode kernel by token count, not by phase
