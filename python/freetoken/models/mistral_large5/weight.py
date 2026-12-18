@@ -48,15 +48,16 @@ _TOP_RENAMES = {
 _LAYER_RE = re.compile(r"^layers\.(\d+)\.(.+)$")
 
 
-def _load_qscale_keys(model_path: str) -> frozenset[str]:
+def _load_qscale_stems(model_path: str) -> frozenset[str]:
     index = Path(model_path) / "consolidated.safetensors.index.json"
     if not index.is_file():
         return frozenset()
     try:
         with index.open() as f:
-            return frozenset(json.load(f)["weight_map"])
+            keys = json.load(f)["weight_map"]
     except (OSError, ValueError, KeyError):
         return frozenset()
+    return frozenset(k[: -len(_QSCALE_SUFFIX)] for k in keys if k.endswith(_QSCALE_SUFFIX))
 
 
 def _dequant_block_fp8(weight: torch.Tensor, qscale: torch.Tensor) -> torch.Tensor:
@@ -78,7 +79,7 @@ def iter_weights(
 ) -> Iterator[tuple[str, torch.Tensor]]:
     args = load_args(cached_load_hf_config(model_path))
     sublayer_blocks = args.sublayer_blocks
-    qscale_keys = _load_qscale_keys(model_path)
+    qscale_stems = _load_qscale_stems(model_path)
     for file in tqdm(iter_weight_files(model_path), desc="Loading mistral_large5 weights"):
         with safetensors.safe_open(file, framework="pt", device=str(device)) as f:
             for raw_name in list(f.keys()):
@@ -101,8 +102,9 @@ def iter_weights(
                         continue
                     name = f"model.layers.{sublayer_blocks[position]}.{rest}"
                 tensor = f.get_tensor(raw_name)
-                if raw_name in qscale_keys:
-                    qscale = f.get_tensor(raw_name.removesuffix(".weight") + _QSCALE_SUFFIX)
+                stem = raw_name.removesuffix(".weight")
+                if raw_name.endswith(".weight") and stem in qscale_stems:
+                    qscale = f.get_tensor(stem + _QSCALE_SUFFIX)
                     tensor = _dequant_block_fp8(tensor, qscale)
                 elif _is_fp32_leaf(name):
                     tensor = tensor.to(torch.float32)
