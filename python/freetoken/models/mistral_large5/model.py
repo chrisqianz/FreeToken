@@ -215,15 +215,16 @@ class GatedDeltaProduct(BaseOP):
         g = -self._a_log.exp() * F.softplus(a_raw.float() + self._dt_bias)  # [T, hv]
         beta = b_raw.float().sigmoid().reshape(total, hv, nh)  # [T, hv, nh]
 
-        # householder expansion: nh delta-rule steps per token; only the last
-        # step of q/k (l2-normed query/key), only the first step of the decay.
-        q_e = q.new_zeros(total, hk, nh, dk)
-        q_e[:, :, -1] = q
-        k_e = k.new_zeros(total, hk, nh, dk)
-        k_e[:, :, -1] = k
+        # householder expansion: nh delta-rule steps per token, laid out as
+        # [tokens, steps, heads, dim] then flattened to [tokens*steps, ...]; only the
+        # last step reads the state with q, only the first step applies the decay.
+        q_e = q.new_zeros(total, nh, hk, dk)
+        q_e[:, -1] = q
+        k_e = k.transpose(1, 2)  # [total, nh, hk, dk]: one key per step
+        v_e = v.transpose(1, 2)  # [total, nh, hv, dv]
         g_e = torch.zeros(total, nh, hv, dtype=torch.float32, device=device)
         g_e[:, 0] = g
-        b_e = beta.transpose(1, 2).reshape(total * nh, hv)
+        b_e = beta.transpose(1, 2)  # [total, nh, hv]
 
         if batch.is_prefill:
             if fla.fresh_state_indices is not None:
@@ -231,7 +232,7 @@ class GatedDeltaProduct(BaseOP):
             o, _, h = chunk_gated_delta_rule(
                 q=q_e.reshape(1, total * nh, hk, dk),
                 k=k_e.reshape(1, total * nh, hk, dk),
-                v=v.reshape(1, total * nh, hv, dv),
+                v=v_e.reshape(1, total * nh, hv, dv),
                 g=g_e.reshape(1, total * nh, hv),
                 beta=b_e.reshape(1, total * nh, hv),
                 scale=dk**-0.5,
@@ -253,7 +254,7 @@ class GatedDeltaProduct(BaseOP):
             core = fused_recurrent_gated_delta_rule(
                 q=q_e.reshape(1, total * nh, hk, dk),
                 k=k_e.reshape(1, total * nh, hk, dk),
-                v=v.reshape(1, total * nh, hv, dv),
+                v=v_e.reshape(1, total * nh, hv, dv),
                 g=g_e.reshape(1, total * nh, hv),
                 beta=b_e.reshape(1, total * nh, hv),
                 scale=dk**-0.5,
