@@ -35,8 +35,9 @@ _FP32_LEAVES = {
 }
 _SKIP_PREFIXES = (
     "attention.indexer.",
-    "mtp.",
+    "mtp_",
     "vision_encoder.",
+    "pre_mm_projector_norm",
     "patch_merger.",
     "vision_language_adapter.",
 )
@@ -84,7 +85,7 @@ def iter_weights(
         with safetensors.safe_open(file, framework="pt", device=str(device)) as f:
             for raw_name in list(f.keys()):
                 if raw_name.endswith(_QSCALE_SUFFIX) or raw_name.startswith(
-                    ("vision_encoder.", "patch_merger.", "vision_language_adapter.", "mtp.")
+                    ("vision_encoder.", "patch_merger.", "vision_language_adapter.", "mtp_", "pre_mm_projector_norm")
                 ):
                     continue
                 if raw_name in _TOP_RENAMES:
