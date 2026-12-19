@@ -610,6 +610,7 @@ class MistralLarge5Model(BaseOP):
         self._mqa_dsa: dict[int, tuple[int, str, int]] = {}
         self._leaders: dict[int, SparseMQA] = {}
         cur_full = -1
+        full_seq = 0
         for li, mixer in enumerate(args.block_mixers):
             if mixer != "full_attention":
                 continue
@@ -617,7 +618,10 @@ class MistralLarge5Model(BaseOP):
                 1 for j in range(li + 1)
                 if args.block_mixers[j] in ("linear_attention", "full_attention")
             ) - 1
-            sh = args.index_sharing[b] if args.index_sharing and b < len(args.index_sharing) else "full"
+            # index_sharing is per full block, not per block: nano has 40 blocks
+            # but only 8 indexer entries, one per full_attention layer in order.
+            sh = args.index_sharing[full_seq] if args.index_sharing else "full"
+            full_seq += 1
             if sh == "shared" and cur_full < 0:
                 sh = "off"
             if sh == "full":
