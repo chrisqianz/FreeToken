@@ -4,9 +4,8 @@ The checkpoint stores block-fp8 (e4m3 with ue8m0 scales per 32 columns) beside
 every quantized dense tensor; here they fold to bf16 so the model sees plain
 linear weights. mxfp4 routed experts never enter the state dict: the engine
 banks loader streams them through ``iter_expert_pieces``. Megatron sublayer
-indices fold onto decoder blocks via ``sublayer_blocks``; the lightning
-indexer, MTP and vision tower keys are filtered out with the modules that
-consume them (P1+).
+indices fold onto decoder blocks via ``sublayer_blocks``; the MTP and vision
+tower keys are filtered out with the modules that consume them (P2).
 """
 
 from __future__ import annotations
@@ -33,7 +32,6 @@ _FP32_LEAVES = {
     "retention_logit",
 }
 _SKIP_PREFIXES = (
-    "attention.indexer.",
     "mtp_",
     "vision_encoder.",
     "pre_mm_projector_norm",
