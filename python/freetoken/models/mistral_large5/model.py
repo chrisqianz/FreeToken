@@ -423,9 +423,9 @@ class DecoderLayer(BaseOP):
         if self.routed_expert_norm is not None:
             # separate wide read for the routed branch: own read logits, then
             # shortcut_moe_pre_norm (reference MistralLatentMoE shortcut_read)
-            sx = torch.matmul(
-                streams_r.view(-1, self.args.num_residual_streams, self.args.hidden_size).float(),
-                torch.sigmoid(self.shortcut_moe_reader.read_logit.float())[:, None],
+            sx = (
+                streams_r.view(-1, self.args.num_residual_streams, self.args.hidden_size).float()
+                * torch.sigmoid(self.shortcut_moe_reader.read_logit.float())[None, :, None]
             ).sum(1).to(streams_r.dtype)
             shortcut_in = self.shortcut_moe_pre_norm.forward(sx)
             routed, shared = self._moe_forward(ffn_in, shortcut_in)
