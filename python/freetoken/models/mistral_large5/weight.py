@@ -168,4 +168,59 @@ def iter_expert_pieces(
     return per_expert_pieces(tensors(), locate, tensors_per_expert=4)
 
 
-__all__ = ["iter_expert_pieces", "iter_weights"]
+_MTP_PREFIX = "mtp_layers.0."
+_MTP_TOP_PREFIXES = ("mtp_linear.", "mtp_norm.", "mtp_norm_e.", "mtp_norm_h.")
+_MTP_INDEXER_PREFIX = "mtp_layers.0.attention.indexer."
+_MTP_EXPERT_RE = re.compile(r"^mtp_layers\.0\.experts\.(\d+)\.w([12])\.(weight|weight_scale)$")
+
+
+def iter_mtp_weights(model_path: str, device: torch.device) -> Iterator[tuple[str, torch.Tensor]]:
+    """The MTP block as the draft names it: dense linears with any fp8 scale folded,
+    its experts left to the banks loader, its lightning indexer left out (the draft runs dense)."""
+    seen = False
+    for file in iter_weight_files(model_path):
+        with safetensors.safe_open(file, framework="pt") as f:
+            for raw_name in list(f.keys()):
+                top = raw_name.startswith(_MTP_TOP_PREFIXES)
+                if not raw_name.startswith(_MTP_PREFIX) and not top:
+                    continue
+                if (
+                    raw_name.endswith(_QSCALE_SUFFIX)
+                    or raw_name.startswith(_MTP_INDEXER_PREFIX)
+                    or _MTP_EXPERT_RE.match(raw_name) is not None
+                ):
+                    continue
+                seen = True
+                tensor = f.get_tensor(raw_name)
+                if tensor.dtype == torch.float8_e4m3fn:
+                    stem = raw_name.removesuffix(".weight")
+                    tensor = _dequant_fp8(tensor, f.get_tensor(stem + _QSCALE_SUFFIX))
+                elif _is_fp32_leaf(raw_name):
+                    tensor = tensor.to(torch.float32)
+                name = raw_name if top else f"layers.0.{raw_name[len(_MTP_PREFIX):]}"
+                yield name, tensor.to(device)
+    if not seen:
+        raise ValueError(f"{model_path} has no mtp_layers.0 weights")
+
+
+def iter_mtp_expert_pieces(model_path: str):
+    """The MTP block's routed experts as per-expert pieces for the draft's resident banks."""
+    from freetoken.moe.expert_pieces import per_expert_pieces
+
+    def locate(name: str):
+        match = _MTP_EXPERT_RE.match(name)
+        if match is None:
+            return None
+        return 0, int(match.group(1)), _EXPERT_ROLES[match.group(2)][match.group(3)]
+
+    def tensors():
+        for file in iter_weight_files(model_path):
+            with safetensors.safe_open(file, framework="pt", device="cpu") as f:
+                for name in list(f.keys()):
+                    if _MTP_EXPERT_RE.match(name) is not None:
+                        yield name, f.get_tensor(name)
+
+    return per_expert_pieces(tensors(), locate, tensors_per_expert=4)
+
+
+__all__ = ["iter_expert_pieces", "iter_mtp_expert_pieces", "iter_mtp_weights", "iter_weights"]
